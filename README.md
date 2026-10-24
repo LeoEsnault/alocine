@@ -4,7 +4,10 @@ Application locale sans authentification : l'accueil s'affiche directement et un
 
 ## Installation et démarrage automatique
 
-Avec Python 3.11+ et Node 20+ installés, lancez depuis la racine du projet :
+L'installateur vérifie Python 3.11+ et Node.js 20+. S'ils sont absents ou
+obsolètes, il les installe avec le gestionnaire natif disponible (Homebrew sous
+macOS, `winget` sous Windows, ou `apt`/`dnf`/`pacman` sous Linux), puis installe
+les dépendances et construit le frontend. Lancez-le depuis la racine :
 
 ```bash
 python3 scripts/install_autostart.py
