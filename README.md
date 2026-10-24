@@ -1,6 +1,24 @@
 # Alocine React + FastAPI
 
-Migration isolée de la page Laravel `/alocine`. Aucun fichier Laravel existant n'est modifié.
+Application locale sans authentification : l'accueil s'affiche directement et un profil local est créé automatiquement.
+
+## Installation et démarrage automatique
+
+Avec Python 3.11+ et Node 20+ installés, lancez depuis la racine du projet :
+
+```bash
+python3 scripts/install_autostart.py
+```
+
+Sous Windows, utilisez `py scripts\install_autostart.py` si `python3` n'est pas disponible.
+
+Le script installe les dépendances backend et frontend, produit le build puis configure le démarrage automatique à l'ouverture de session :
+
+- Linux : service `systemd --user` ;
+- macOS : agent `launchd` ;
+- Windows : tâche planifiée `Alocine`.
+
+Après l'installation, l'application est accessible sur http://localhost:5173 et l'API sur http://localhost:8091. Pour la démarrer immédiatement dans le terminal, utilisez `python3 scripts/start.py`.
 
 ## Démarrage sans Docker
 

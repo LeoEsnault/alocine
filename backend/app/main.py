@@ -1,28 +1,24 @@
-import base64
-import hashlib
-import hmac
-import json
 import os
 import random
 import re
-import secrets
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 PURSTREAM_URL = os.getenv(
-    "PURSTREAM_URL", "https://api.purstream.art/api/v1/catalog/movies"
+    "PURSTREAM_URL", "https://api.purstream.sh/api/v1/catalog/movies"
 )
 TIMEOUT_SECONDS = float(os.getenv("UPSTREAM_TIMEOUT", "20"))
-AUTH_SECRET = os.getenv("AUTH_SECRET", "change-this-development-secret")
 DB_PATH = Path(os.getenv("DATABASE_PATH", Path(__file__).resolve().parent.parent / "alocine.db"))
+LOCAL_USER_EMAIL = "local@alocine"
+LOCAL_USER_NAME = "Utilisateur local"
 
 app = FastAPI(title="Alocine API", version="0.1.0")
 app.add_middleware(
@@ -32,12 +28,6 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["*"],
 )
-
-
-class AuthRequest(BaseModel):
-    email: str = Field(min_length=5, max_length=254)
-    password: str = Field(min_length=8, max_length=128)
-    name: str | None = Field(default=None, max_length=80)
 
 
 class ProgressRequest(BaseModel):
@@ -137,50 +127,28 @@ def init_db() -> None:
             connection.execute("ALTER TABLE profile_progress ADD COLUMN completed INTEGER NOT NULL DEFAULT 0")
         if "skipped_auto" not in progress_columns:
             connection.execute("ALTER TABLE profile_progress ADD COLUMN skipped_auto INTEGER NOT NULL DEFAULT 0")
+        local_user = connection.execute(
+            "SELECT id FROM users WHERE email=?", (LOCAL_USER_EMAIL,)
+        ).fetchone()
+        if local_user:
+            local_user_id = int(local_user["id"])
+        else:
+            cursor = connection.execute(
+                "INSERT INTO users(email,name,password_hash,created_at) VALUES(?,?,?,?)",
+                (LOCAL_USER_EMAIL, LOCAL_USER_NAME, "local-only", int(time.time())),
+            )
+            local_user_id = int(cursor.lastrowid)
+        has_local_profile = connection.execute(
+            "SELECT 1 FROM profiles WHERE user_id=?", (local_user_id,)
+        ).fetchone()
+        if not has_local_profile:
+            connection.execute(
+                "INSERT INTO profiles(user_id,name,avatar,created_at) VALUES(?,?,?,?)",
+                (local_user_id, LOCAL_USER_NAME, 0, int(time.time())),
+            )
 
 
 init_db()
-
-
-def hash_password(password: str, salt: bytes | None = None) -> str:
-    salt = salt or secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 310_000)
-    return f"{base64.urlsafe_b64encode(salt).decode()}:{base64.urlsafe_b64encode(digest).decode()}"
-
-
-def verify_password(password: str, stored: str) -> bool:
-    try:
-        salt_value, digest_value = stored.split(":", 1)
-        candidate = hash_password(password, base64.urlsafe_b64decode(salt_value))
-        return hmac.compare_digest(candidate.split(":", 1)[1], digest_value)
-    except (ValueError, TypeError):
-        return False
-
-
-def create_token(user_id: int) -> str:
-    payload = base64.urlsafe_b64encode(json.dumps({"sub": user_id, "exp": int(time.time()) + 2_592_000}, separators=(",", ":")).encode()).decode().rstrip("=")
-    signature = base64.urlsafe_b64encode(hmac.new(AUTH_SECRET.encode(), payload.encode(), hashlib.sha256).digest()).decode().rstrip("=")
-    return f"{payload}.{signature}"
-
-
-def current_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Authentification requise")
-    try:
-        payload, signature = authorization[7:].split(".", 1)
-        expected = base64.urlsafe_b64encode(hmac.new(AUTH_SECRET.encode(), payload.encode(), hashlib.sha256).digest()).decode().rstrip("=")
-        if not hmac.compare_digest(signature, expected):
-            raise ValueError
-        decoded = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-        if int(decoded["exp"]) < time.time():
-            raise ValueError
-        with db() as connection:
-            row = connection.execute("SELECT id,email,name FROM users WHERE id=?", (int(decoded["sub"]),)).fetchone()
-        if not row:
-            raise ValueError
-        return dict(row)
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
-        raise HTTPException(status_code=401, detail="Session invalide")
 
 
 async def fetch_catalog(
@@ -211,7 +179,7 @@ async def fetch_catalog(
             response.raise_for_status()
             payload = response.json()
     except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(status_code=502, detail="Le catalogue distant est indisponible") from exc
+        raise HTTPException(status_code=502, detail="Le catalogue Purstream est indisponible") from exc
 
     items = payload.get("data", {}).get("items", {}).get("data", [])
     return [{**item, "type": media_type} for item in items if isinstance(item, dict)]
@@ -225,107 +193,45 @@ async def fetch_media(path: str) -> dict[str, Any]:
             response.raise_for_status()
             return response.json()
     except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(status_code=502, detail="Le média distant est indisponible") from exc
-
-
-@app.get("/api/hls/master.m3u8")
-async def localized_hls_master(url: str = Query(..., max_length=2000), lang: Literal["fr", "vo"] = "fr") -> Response:
-    parsed = urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname or not (parsed.hostname == "finepulfe.xyz" or parsed.hostname.endswith(".finepulfe.xyz")):
-        raise HTTPException(status_code=400, detail="Source HLS non autorisée")
-    try:
-        async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=True) as client:
-            upstream = await client.get(url)
-            upstream.raise_for_status()
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail="Manifeste HLS indisponible") from exc
-    lines = upstream.text.splitlines()
-    audio_lines = [line for line in lines if line.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in line.upper()]
-    wanted = re.compile(r'LANGUAGE="?(en|eng)"?|NAME="?English', re.I) if lang == "vo" else re.compile(r'LANGUAGE="?(fr|fre|fra)"?|NAME="?Fran', re.I)
-    selected = next((line for line in audio_lines if wanted.search(line)), None)
-    if not selected:
-        raise HTTPException(status_code=404, detail="Piste audio demandée indisponible")
-    rewritten: list[str] = []
-    for line in lines:
-        if line in audio_lines and line != selected:
-            continue
-        if line == selected:
-            line = re.sub(r"DEFAULT=(YES|NO)", "DEFAULT=YES", line, flags=re.I)
-            line = re.sub(r"AUTOSELECT=(YES|NO)", "AUTOSELECT=YES", line, flags=re.I)
-        line = re.sub(r'URI="([^"]+)"', lambda match: f'URI="{urljoin(url, match.group(1))}"', line)
-        if line.strip() and not line.lstrip().startswith("#"):
-            line = urljoin(url, line.strip())
-        rewritten.append(line)
-    return Response("\n".join(rewritten) + "\n", media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "no-store"})
-
-
-@app.post("/api/auth/register")
-async def register(body: AuthRequest) -> dict[str, Any]:
-    email = body.email.strip().casefold()
-    if "@" not in email:
-        raise HTTPException(status_code=422, detail="Adresse email invalide")
-    name = (body.name or email.split("@", 1)[0]).strip() or "Utilisateur"
-    try:
-        with db() as connection:
-            cursor = connection.execute("INSERT INTO users(email,name,password_hash,created_at) VALUES(?,?,?,?)", (email, name, hash_password(body.password), int(time.time())))
-            user_id = int(cursor.lastrowid)
-            connection.execute("INSERT INTO profiles(user_id,name,avatar,created_at) VALUES(?,?,?,?)", (user_id, name, 0, int(time.time())))
-    except sqlite3.IntegrityError:
-        raise HTTPException(status_code=409, detail="Un compte existe déjà avec cet email")
-    return {"token": create_token(user_id), "user": {"id": user_id, "email": email, "name": name}}
-
-
-@app.post("/api/auth/login")
-async def login(body: AuthRequest) -> dict[str, Any]:
-    with db() as connection:
-        row = connection.execute("SELECT id,email,name,password_hash FROM users WHERE email=?", (body.email.strip().casefold(),)).fetchone()
-    if not row or not verify_password(body.password, row["password_hash"]):
-        raise HTTPException(status_code=401, detail="Email ou mot de passe incorrect")
-    user = {"id": row["id"], "email": row["email"], "name": row["name"]}
-    return {"token": create_token(row["id"]), "user": user}
-
-
-@app.get("/api/auth/me")
-async def me(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
-    return {"user": user}
+        raise HTTPException(status_code=502, detail="Le média Purstream est indisponible") from exc
 
 
 @app.get("/api/profiles")
-async def profiles(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+async def profiles() -> dict[str, Any]:
     with db() as connection:
-        rows = connection.execute("SELECT id,name,avatar,language,auto_next_seconds FROM profiles WHERE user_id=? ORDER BY id", (user["id"],)).fetchall()
-        if not rows:
-            connection.execute("INSERT INTO profiles(user_id,name,avatar,created_at) VALUES(?,?,?,?)", (user["id"], user["name"], 0, int(time.time())))
-            rows = connection.execute("SELECT id,name,avatar,language,auto_next_seconds FROM profiles WHERE user_id=? ORDER BY id", (user["id"],)).fetchall()
+        rows = connection.execute("SELECT id,name,avatar,language,auto_next_seconds FROM profiles ORDER BY id").fetchall()
     return {"items": [dict(row) for row in rows]}
 
 
 @app.post("/api/profiles")
-async def create_profile(body: ProfileRequest, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+async def create_profile(body: ProfileRequest) -> dict[str, Any]:
     with db() as connection:
-        count = connection.execute("SELECT COUNT(*) FROM profiles WHERE user_id=?", (user["id"],)).fetchone()[0]
+        count = connection.execute("SELECT COUNT(*) FROM profiles").fetchone()[0]
         if count >= 5:
             raise HTTPException(status_code=409, detail="Vous pouvez créer au maximum 5 profils")
-        cursor = connection.execute("INSERT INTO profiles(user_id,name,avatar,language,auto_next_seconds,created_at) VALUES(?,?,?,?,?,?)", (user["id"], body.name.strip(), body.avatar, body.language, body.auto_next_seconds, int(time.time())))
+        local_user_id = connection.execute(
+            "SELECT id FROM users WHERE email=?", (LOCAL_USER_EMAIL,)
+        ).fetchone()["id"]
+        cursor = connection.execute("INSERT INTO profiles(user_id,name,avatar,language,auto_next_seconds,created_at) VALUES(?,?,?,?,?,?)", (local_user_id, body.name.strip(), body.avatar, body.language, body.auto_next_seconds, int(time.time())))
         profile_id = int(cursor.lastrowid)
     return {"profile": {"id": profile_id, "name": body.name.strip(), "avatar": body.avatar, "language": body.language, "auto_next_seconds": body.auto_next_seconds}}
 
 
 @app.put("/api/profiles/{profile_id}")
-async def update_profile(profile_id: int, body: ProfileRequest, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+async def update_profile(profile_id: int, body: ProfileRequest) -> dict[str, Any]:
     with db() as connection:
-        cursor = connection.execute("UPDATE profiles SET name=?,avatar=?,language=?,auto_next_seconds=? WHERE id=? AND user_id=?", (body.name.strip(), body.avatar, body.language, body.auto_next_seconds, profile_id, user["id"]))
+        cursor = connection.execute("UPDATE profiles SET name=?,avatar=?,language=?,auto_next_seconds=? WHERE id=?", (body.name.strip(), body.avatar, body.language, body.auto_next_seconds, profile_id))
         if not cursor.rowcount:
             raise HTTPException(status_code=404, detail="Profil introuvable")
     return {"profile": {"id": profile_id, "name": body.name.strip(), "avatar": body.avatar, "language": body.language, "auto_next_seconds": body.auto_next_seconds}}
 
 
 @app.put("/api/progress")
-async def save_progress(body: ProgressRequest, user: dict[str, Any] = Depends(current_user)) -> dict[str, str]:
+async def save_progress(body: ProgressRequest) -> dict[str, str]:
     with db() as connection:
-        owns = connection.execute("SELECT 1 FROM profiles WHERE id=? AND user_id=?", (body.profile_id, user["id"])).fetchone()
-        if not owns:
-            raise HTTPException(status_code=403, detail="Profil invalide")
+        profile = connection.execute("SELECT 1 FROM profiles WHERE id=?", (body.profile_id,)).fetchone()
+        if not profile:
+            raise HTTPException(status_code=404, detail="Profil introuvable")
         connection.execute("""INSERT INTO profile_progress(profile_id,media_id,season,episode,position,duration,title,episode_title,poster,updated_at,completed,skipped_auto)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(profile_id,media_id,season,episode) DO UPDATE SET
             position=excluded.position,duration=excluded.duration,title=excluded.title,episode_title=excluded.episode_title,poster=excluded.poster,updated_at=excluded.updated_at,
@@ -335,22 +241,22 @@ async def save_progress(body: ProgressRequest, user: dict[str, Any] = Depends(cu
 
 
 @app.get("/api/series-settings/{media_id}")
-async def get_series_setting(media_id: int, profile_id: int = Query(...), user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+async def get_series_setting(media_id: int, profile_id: int = Query(...)) -> dict[str, Any]:
     with db() as connection:
-        owns = connection.execute("SELECT 1 FROM profiles WHERE id=? AND user_id=?", (profile_id, user["id"])).fetchone()
-        if not owns:
-            raise HTTPException(status_code=403, detail="Profil invalide")
+        profile = connection.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone()
+        if not profile:
+            raise HTTPException(status_code=404, detail="Profil introuvable")
         row = connection.execute("SELECT trigger_seconds FROM series_settings WHERE profile_id=? AND media_id=?", (profile_id, media_id)).fetchone()
         profile_row = connection.execute("SELECT auto_next_seconds FROM profiles WHERE id=?", (profile_id,)).fetchone()
     return {"trigger_seconds": int(row["trigger_seconds"]) if row else int(profile_row["auto_next_seconds"]), "is_override": bool(row)}
 
 
 @app.put("/api/series-settings/{media_id}")
-async def save_series_setting(media_id: int, body: SeriesSettingRequest, user: dict[str, Any] = Depends(current_user)) -> dict[str, int]:
+async def save_series_setting(media_id: int, body: SeriesSettingRequest) -> dict[str, int]:
     with db() as connection:
-        owns = connection.execute("SELECT 1 FROM profiles WHERE id=? AND user_id=?", (body.profile_id, user["id"])).fetchone()
-        if not owns:
-            raise HTTPException(status_code=403, detail="Profil invalide")
+        profile = connection.execute("SELECT 1 FROM profiles WHERE id=?", (body.profile_id,)).fetchone()
+        if not profile:
+            raise HTTPException(status_code=404, detail="Profil introuvable")
         connection.execute("""INSERT INTO series_settings(profile_id,media_id,trigger_seconds,updated_at) VALUES(?,?,?,?)
             ON CONFLICT(profile_id,media_id) DO UPDATE SET trigger_seconds=excluded.trigger_seconds,updated_at=excluded.updated_at""",
             (body.profile_id, media_id, body.trigger_seconds, int(time.time())))
@@ -358,10 +264,11 @@ async def save_series_setting(media_id: int, body: SeriesSettingRequest, user: d
 
 
 @app.get("/api/progress")
-async def history(profile_id: int = Query(...), user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+async def history(profile_id: int = Query(...)) -> dict[str, Any]:
     with db() as connection:
-        owns = connection.execute("SELECT 1 FROM profiles WHERE id=? AND user_id=?", (profile_id, user["id"])).fetchone()
-        if not owns: raise HTTPException(status_code=403, detail="Profil invalide")
+        profile = connection.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone()
+        if not profile:
+            raise HTTPException(status_code=404, detail="Profil introuvable")
         rows = connection.execute("""SELECT p.* FROM profile_progress p JOIN
             (SELECT media_id,MAX(updated_at) updated_at FROM profile_progress WHERE profile_id=? GROUP BY media_id) latest
             ON latest.media_id=p.media_id AND latest.updated_at=p.updated_at
@@ -370,20 +277,21 @@ async def history(profile_id: int = Query(...), user: dict[str, Any] = Depends(c
 
 
 @app.get("/api/progress/media/{media_id}")
-async def media_progress(media_id: int, profile_id: int = Query(...), user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+async def media_progress(media_id: int, profile_id: int = Query(...)) -> dict[str, Any]:
     with db() as connection:
-        owns = connection.execute("SELECT 1 FROM profiles WHERE id=? AND user_id=?", (profile_id, user["id"])).fetchone()
-        if not owns: raise HTTPException(status_code=403, detail="Profil invalide")
+        profile = connection.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone()
+        if not profile:
+            raise HTTPException(status_code=404, detail="Profil introuvable")
         row = connection.execute("SELECT * FROM profile_progress WHERE profile_id=? AND media_id=? ORDER BY updated_at DESC LIMIT 1", (profile_id, media_id)).fetchone()
     return {"item": dict(row) if row else None}
 
 
 @app.get("/api/progress/media/{media_id}/episodes")
-async def episode_progress(media_id: int, profile_id: int = Query(...), season: int = Query(1, ge=1), user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+async def episode_progress(media_id: int, profile_id: int = Query(...), season: int = Query(1, ge=1)) -> dict[str, Any]:
     with db() as connection:
-        owns = connection.execute("SELECT 1 FROM profiles WHERE id=? AND user_id=?", (profile_id, user["id"])).fetchone()
-        if not owns:
-            raise HTTPException(status_code=403, detail="Profil invalide")
+        profile = connection.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone()
+        if not profile:
+            raise HTTPException(status_code=404, detail="Profil introuvable")
         rows = connection.execute("SELECT episode,position,duration,completed,skipped_auto,updated_at FROM profile_progress WHERE profile_id=? AND media_id=? AND season=? ORDER BY episode", (profile_id, media_id, season)).fetchall()
     return {"items": [dict(row) for row in rows]}
 
@@ -439,7 +347,7 @@ async def categories() -> dict[str, Any]:
             response.raise_for_status()
             payload = response.json()
     except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(status_code=502, detail="Les catégories sont indisponibles") from exc
+        raise HTTPException(status_code=502, detail="Les catégories Purstream sont indisponibles") from exc
     data = payload.get("data", payload) if isinstance(payload, dict) else payload
     if isinstance(data, dict):
         items = data.get("items", data.get("data", data.get("categories", [])))
@@ -462,21 +370,14 @@ async def search(q: str = Query(..., min_length=2, max_length=100)) -> dict[str,
             response.raise_for_status()
             payload = response.json()
     except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(status_code=502, detail="La recherche distante est indisponible") from exc
-
+        raise HTTPException(status_code=502, detail="La recherche Purstream est indisponible") from exc
+    needle = query.casefold()
     raw_items = (
         payload.get("data", {})
         .get("items", {})
         .get("movies", {})
         .get("items", [])
     )
-    needle = query.casefold()
-
-    def relevance(item: dict[str, Any]) -> tuple[int, int, str]:
-        item_title = str(item.get("title") or "").casefold()
-        rank = 0 if item_title == needle else 1 if item_title.startswith(needle) else 2
-        return rank, item_title.find(needle) if needle in item_title else 9999, item_title
-
     items = []
     for item in raw_items:
         if not isinstance(item, dict):
@@ -490,7 +391,12 @@ async def search(q: str = Query(..., min_length=2, max_length=100)) -> dict[str,
                 "year": release_date[:4] if release_date else None,
             }
         )
-    items.sort(key=relevance)
+    items.sort(
+        key=lambda item: (
+            0 if str(item.get("title") or "").casefold() == needle else 1,
+            str(item.get("title") or "").casefold(),
+        )
+    )
     return {"items": items, "count": len(items), "query": query}
 
 
@@ -510,19 +416,22 @@ async def media_detail(
     if is_series:
         season_payload = await fetch_media(f"/media/{media_id}/season/{season}")
         episodes = season_payload.get("data", {}).get("items", {}).get("episodes", [])
-
     streams: dict[str, Any] = {"fr": {}, "vo": {}}
     for item in media.get("urls", []):
         language = "fr" if "VF" in str(item.get("name", "")).upper() else "vo"
         if is_series:
             match = re.search(r"S(\d+)/E(\d+)", str(item.get("url", "")))
             if match:
-                # Expose stable, unpadded keys ("1" instead of "01") so the
-                # frontend can address a season/episode using their numeric ids.
                 season_key = str(int(match.group(1)))
                 episode_key = str(int(match.group(2)))
                 streams[language].setdefault(season_key, {})[episode_key] = item
         else:
             streams[language].setdefault("movie", []).append(item)
-
-    return {"media": media, "episodes": episodes, "streams": streams, "season": season, "language": lang, "isSeries": is_series}
+    return {
+        "media": media,
+        "episodes": episodes,
+        "streams": streams,
+        "season": season,
+        "language": lang,
+        "isSeries": is_series,
+    }
