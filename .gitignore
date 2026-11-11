@@ -1,8 +1,6 @@
 # Variables d'environnement et secrets
 .env
 .env.*
-!.env.example
-!**/.env.example
 
 # Ressources et dépendances locales
 node_modules/

@@ -21,14 +21,19 @@ Le script installe les dépendances backend et frontend, produit le build puis c
 - macOS : agent `launchd` ;
 - Windows : tâche planifiée `Alocine`.
 
-Après l'installation, l'application est accessible sur http://localhost:5173 et l'API sur http://localhost:8091. Pour la démarrer immédiatement dans le terminal, utilisez `python3 scripts/start.py`.
+Après l'installation, l'application est accessible sur http://localhost:9000 et l'API sur http://localhost:8091. L'installateur démarre aussi le service ; pour un lancement manuel avec `python3 scripts/start.py`, arrêtez d'abord toute instance existante. Les ports 9000 et 8091 doivent être libres.
+
+Aucun fichier `.env` n'est nécessaire : les adresses locales sont définies dans
+le code. L'installateur construit le frontend avant de configurer le démarrage
+automatique ; après une modification du frontend, relancez `npm run build` dans
+`frontend` avant d'utiliser `scripts/start.py`.
 
 ## Démarrage sans Docker
 
 API (Python 3.11+) :
 
 ```bash
-cd alocine-react/backend
+cd backend
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -38,29 +43,34 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8091
 Frontend (dans un second terminal, Node 20+) :
 
 ```bash
-cd alocine-react/frontend
-cp .env.example .env
+cd frontend
 npm install
 npm run dev
 ```
 
-- Frontend : http://localhost:5173
+- Frontend : http://localhost:9000
 - API : http://localhost:8091
 - Documentation API : http://localhost:8091/docs
 
+L'API récupère automatiquement l'adresse officielle de Purstream depuis le
+statut de `purstream.wiki` au chargement de l'application. Elle construit ensuite
+l'adresse de l'API avec le sous-domaine `api`. Si le wiki est indisponible, le chargement du
+catalogue signale une erreur.
+
+La page `/history` affiche les dernières lectures du profil actif sous forme de
+cartes. Sélectionnez un titre pour ouvrir sa fiche et reprendre la lecture.
+
 ## Déploiement VPS
 
-1. Faire tourner FastAPI avec `uvicorn` derrière Nginx (ou avec un service systemd).
-2. Placer l'URL HTTPS publique de l'API dans `frontend/.env.production` :
-   `VITE_API_URL=https://api.cinema.example.com`.
-3. Exécuter `npm ci && npm run build` dans `frontend`.
-4. Servir le dossier statique `frontend/dist` avec Nginx.
-5. Régler `CORS_ORIGINS` côté API avec le domaine exact du frontend.
+La configuration fournie est destinée à un accès local : le frontend appelle
+`http://localhost:8091` et l'API accepte les origines locales sur le port 9000.
+Pour un accès distant, il faut adapter l'adresse API dans `frontend/src/main.jsx`
+et les origines CORS dans `backend/app/main.py`, puis reconstruire le frontend.
+Protégez également l'accès à l'API : l'application ne dispose pas d'authentification.
 
 ## Démarrage Docker optionnel
 
 ```bash
-cd alocine-react
 docker compose up -d --build
 ```
 

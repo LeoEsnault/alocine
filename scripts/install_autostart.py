@@ -151,7 +151,8 @@ WantedBy=default.target
         encoding="utf-8",
     )
     run(["systemctl", "--user", "daemon-reload"])
-    run(["systemctl", "--user", "enable", "--now", "alocine.service"])
+    run(["systemctl", "--user", "enable", "alocine.service"])
+    run(["systemctl", "--user", "restart", "alocine.service"])
 
 
 def configure_macos() -> None:
@@ -198,4 +199,4 @@ if __name__ == "__main__":
     resolve_prerequisites()
     install_dependencies_and_build()
     configure_autostart()
-    print("Alocine est installé et démarrera automatiquement à votre prochaine ouverture de session.")
+    print("Alocine est installé sur http://localhost:9000 et démarrera automatiquement à votre prochaine ouverture de session.")

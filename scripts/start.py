@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,8 +20,13 @@ VENV_PYTHON = BACKEND / ".venv" / ("Scripts/python.exe" if os.name == "nt" else 
 def main() -> None:
     if not VENV_PYTHON.exists():
         raise SystemExit("Installation absente. Exécutez d'abord : python scripts/install_autostart.py")
+    if not (FRONTEND / "dist" / "index.html").is_file():
+        raise SystemExit("Frontend non construit. Exécutez d'abord : python scripts/install_autostart.py")
 
-    npm = "npm.cmd" if os.name == "nt" else "npm"
+    npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+    if not npm:
+        raise SystemExit("npm introuvable. Exécutez d'abord : python scripts/install_autostart.py")
+    print("Démarrage : http://localhost:9000 (API : http://localhost:8091)", flush=True)
     processes = [
         subprocess.Popen(
             [str(VENV_PYTHON), "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8091"],

@@ -7,8 +7,6 @@ services:
       - ./backend/app:/app/app
     ports:
       - "8091:8000"
-    environment:
-      CORS_ORIGINS: http://localhost:5173
 
   web:
     build: ./frontend
@@ -17,8 +15,6 @@ services:
     volumes:
       - ./frontend/src:/app/src
     ports:
-      - "5173:5173"
-    environment:
-      VITE_API_URL: http://localhost:8091
+      - "9000:9000"
     depends_on:
       - api

@@ -1,3 +1,5 @@
+import asyncio
+import ipaddress
 import os
 import random
 import re
@@ -5,25 +7,25 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-PURSTREAM_URL = os.getenv(
-    "PURSTREAM_URL", "https://api.purstream.sh/api/v1/catalog/movies"
-)
+PURSTREAM_STATUS_URL = "https://purstream.wiki/api/server-status"
 TIMEOUT_SECONDS = float(os.getenv("UPSTREAM_TIMEOUT", "20"))
 DB_PATH = Path(os.getenv("DATABASE_PATH", Path(__file__).resolve().parent.parent / "alocine.db"))
 LOCAL_USER_EMAIL = "local@alocine"
 LOCAL_USER_NAME = "Utilisateur local"
+purstream_api_url: str | None = None
+purstream_url_lock = asyncio.Lock()
 
 app = FastAPI(title="Alocine API", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","),
+    allow_origins=["http://localhost:9000", "http://127.0.0.1:9000"],
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["*"],
@@ -151,6 +153,56 @@ def init_db() -> None:
 init_db()
 
 
+async def resolve_purstream_api_url(*, refresh: bool = False) -> str:
+    global purstream_api_url
+    async with purstream_url_lock:
+        if purstream_api_url is not None and not refresh:
+            return purstream_api_url
+        try:
+            async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
+                response = await client.get(PURSTREAM_STATUS_URL)
+                response.raise_for_status()
+                payload = response.json()
+            servers = payload.get("servers") if isinstance(payload, dict) else None
+            if not isinstance(servers, list):
+                raise ValueError("Liste des serveurs absente")
+            server = next(
+                (item for item in servers if isinstance(item, dict) and item.get("id") == "main"),
+                None,
+            )
+            url = server.get("url") if server else None
+            if not isinstance(url, str):
+                raise ValueError("Adresse principale absente")
+            parsed = urlsplit(url)
+            host = parsed.hostname
+            if (
+                parsed.scheme != "https"
+                or not host
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.port is not None
+                or parsed.path not in ("", "/")
+                or parsed.query
+                or parsed.fragment
+                or len(host) > 253
+                or "." not in host
+                or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in host.split("."))
+            ):
+                raise ValueError("Adresse principale invalide")
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                pass
+            else:
+                raise ValueError("Adresse principale invalide")
+            purstream_api_url = f"https://api.{host}/api/v1"
+            return purstream_api_url
+        except (httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(
+                status_code=502, detail="Impossible de récupérer l'adresse Purstream depuis le wiki"
+            ) from exc
+
+
 async def fetch_catalog(
     media_type: Literal["tv", "movie"],
     *,
@@ -173,9 +225,10 @@ async def fetch_catalog(
     if category_ids and len(category_ids) > 1:
         params.pop("categoriesIds", None)
         params["categoriesIds[]"] = category_ids
+    base_url = await resolve_purstream_api_url()
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
-            response = await client.get(PURSTREAM_URL, params=params)
+            response = await client.get(f"{base_url}/catalog/movies", params=params)
             response.raise_for_status()
             payload = response.json()
     except (httpx.HTTPError, ValueError) as exc:
@@ -186,7 +239,7 @@ async def fetch_catalog(
 
 
 async def fetch_media(path: str) -> dict[str, Any]:
-    base_url = PURSTREAM_URL.split("/catalog/movies", 1)[0]
+    base_url = await resolve_purstream_api_url()
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
             response = await client.get(f"{base_url}{path}")
@@ -269,10 +322,13 @@ async def history(profile_id: int = Query(...)) -> dict[str, Any]:
         profile = connection.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone()
         if not profile:
             raise HTTPException(status_code=404, detail="Profil introuvable")
-        rows = connection.execute("""SELECT p.* FROM profile_progress p JOIN
-            (SELECT media_id,MAX(updated_at) updated_at FROM profile_progress WHERE profile_id=? GROUP BY media_id) latest
-            ON latest.media_id=p.media_id AND latest.updated_at=p.updated_at
-            WHERE p.profile_id=? ORDER BY p.updated_at DESC LIMIT 100""", (profile_id, profile_id)).fetchall()
+        rows = connection.execute("""SELECT p.* FROM profile_progress p
+            WHERE p.profile_id=? AND p.rowid=(
+                SELECT latest.rowid FROM profile_progress latest
+                WHERE latest.profile_id=p.profile_id AND latest.media_id=p.media_id
+                ORDER BY latest.updated_at DESC, latest.rowid DESC LIMIT 1
+            )
+            ORDER BY p.updated_at DESC, p.rowid DESC LIMIT 100""", (profile_id,)).fetchall()
     return {"items": [dict(row) for row in rows]}
 
 
@@ -282,7 +338,7 @@ async def media_progress(media_id: int, profile_id: int = Query(...)) -> dict[st
         profile = connection.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone()
         if not profile:
             raise HTTPException(status_code=404, detail="Profil introuvable")
-        row = connection.execute("SELECT * FROM profile_progress WHERE profile_id=? AND media_id=? ORDER BY updated_at DESC LIMIT 1", (profile_id, media_id)).fetchone()
+        row = connection.execute("SELECT * FROM profile_progress WHERE profile_id=? AND media_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 1", (profile_id, media_id)).fetchone()
     return {"item": dict(row) if row else None}
 
 
@@ -303,6 +359,7 @@ async def health() -> dict[str, str]:
 
 @app.get("/api/home")
 async def home() -> dict[str, Any]:
+    await resolve_purstream_api_url(refresh=True)
     featured_series = await fetch_catalog("tv", sort_by="newest", per_page=20)
     featured_movies = await fetch_catalog("movie", sort_by="newest", per_page=20)
     series = await fetch_catalog("tv", per_page=200)
@@ -340,7 +397,7 @@ async def catalog(
 
 @app.get("/api/categories")
 async def categories() -> dict[str, Any]:
-    base_url = PURSTREAM_URL.split("/catalog/movies", 1)[0]
+    base_url = await resolve_purstream_api_url()
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
             response = await client.get(f"{base_url}/catalog/categories")
@@ -361,7 +418,7 @@ async def categories() -> dict[str, Any]:
 @app.get("/api/search")
 async def search(q: str = Query(..., min_length=2, max_length=100)) -> dict[str, Any]:
     query = q.strip()
-    base_url = PURSTREAM_URL.split("/catalog/movies", 1)[0]
+    base_url = await resolve_purstream_api_url()
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
             response = await client.get(
